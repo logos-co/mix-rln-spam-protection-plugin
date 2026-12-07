@@ -525,6 +525,114 @@ proc checkBatchSkips() {.async.} =
   check not (await sp.verifyProofAsync(conflict.toBytes(), @[])).tryGet()
   check (await sp.verifyProofAsync(unseen.toBytes(), @[])).tryGet()
 
+type FakeMembership = ref object
+  reply: JsonNode
+  reads: int
+
+proc membershipCall(
+    m: FakeMembership
+): proc(methodName: string, args: JsonNode): Future[Result[JsonNode, string]] {.
+  async: (raises: [CancelledError])
+.} =
+  result = proc(
+      methodName: string, args: JsonNode
+  ): Future[Result[JsonNode, string]] {.async: (raises: [CancelledError]).} =
+    case methodName
+    of "get_registry_parameters":
+      return ok(%*{"epoch_size_sec": 10, "max_epoch_gap": 3})
+    of "get_membership_state":
+      inc m.reads
+      if m.reply.isNil:
+        return err("no answer")
+      return ok(m.reply)
+    else:
+      return err("unexpected call: " & methodName)
+
+proc checkMembership() {.async.} =
+  testNow = 1_700_000_000
+  var config = moduleConfig()
+  config.membershipPollMs = 20
+  let fake = FakeMembership(reply: %*{"state": "pending"})
+  let sp = ModuleRlnProtection.new(config, membershipCall(fake)).tryGet()
+  sp.setNowUnix(testClock)
+  sp.setPublishCallback(
+    proc(topic: string, payload: seq[byte]): Future[Result[void, string]] {.async.} =
+      return ok()
+  )
+  check sp.membership().state == MixMembershipState.Awaiting
+  check parseMembership(%*{"state": "failed"}).tryGet().state ==
+    MixMembershipState.Unusable
+
+  var seen: seq[MixMembership]
+  var epochs: seq[uint64]
+  sp.registerOnMembershipChange(
+    proc(m: MixMembership) {.gcsafe, raises: [].} =
+      seen.add(m)
+  )
+  sp.registerOnEpochChange(
+    proc(epoch: uint64) {.gcsafe, raises: [].} =
+      epochs.add(epoch)
+  )
+
+  fake.reply = %*{"state": "active", "rate_limit": 20}
+  check (await sp.start()).isOk
+  # Read before the first epoch is announced.
+  check:
+    seen == @[MixMembership(state: MixMembershipState.Ready, rateLimit: 20)]
+    epochs.len == 1
+
+  # An unanswered read keeps the last membership.
+  fake.reply = nil
+  let reads = fake.reads
+  waitUntil(fake.reads > reads)
+  check sp.membership().state == MixMembershipState.Ready
+
+  fake.reply = %*{"state": "grace_period", "rate_limit": 50}
+  waitUntil(sp.membership().rateLimit == 50)
+  fake.reply = %*{"state": "slashed"}
+  waitUntil(sp.membership().state == MixMembershipState.Unusable)
+  fake.reply = %*{"state": "something_new"}
+  let before = fake.reads
+  waitUntil(fake.reads > before)
+  # A usable membership without a rate cannot prove: it is not taken.
+  fake.reply = %*{"state": "active"}
+  let unrated = fake.reads
+  waitUntil(fake.reads > unrated)
+  check:
+    sp.membership().state == MixMembershipState.Unusable
+    seen.len == 3
+
+  fake.reply = %*{"state": "active", "rate_limit": 20}
+  waitUntil(sp.membership().state == MixMembershipState.Ready)
+  await sp.stop()
+  check sp.membership().state == MixMembershipState.Awaiting
+
+proc checkMembershipStopDuringStart() {.async.} =
+  ## A stop while the first membership read is outstanding ends the start.
+  let fake = FakeMembership(reply: %*{"state": "active", "rate_limit": 20})
+  var gate = newFuture[void]()
+  let slow = proc(
+      methodName: string, args: JsonNode
+  ): Future[Result[JsonNode, string]] {.async: (raises: [CancelledError]).} =
+    if methodName == "get_membership_state":
+      try:
+        await gate
+      except CatchableError:
+        discard
+    return await membershipCall(fake)(methodName, args)
+  let sp = ModuleRlnProtection.new(moduleConfig(), slow).tryGet()
+  sp.setPublishCallback(
+    proc(topic: string, payload: seq[byte]): Future[Result[void, string]] {.async.} =
+      return ok()
+  )
+  let starting = sp.start()
+  await sleepAsync(chronos.milliseconds(10))
+  await sp.stop()
+  gate.complete()
+  check:
+    (await starting).isErr
+    sp.membership().state == MixMembershipState.Awaiting
+
 proc checkParameters() {.async.} =
   let config = ModuleRlnConfig(
     registryId: "registry",
@@ -684,6 +792,10 @@ suite "Shared RLN module adapter":
     waitFor checkBatchSpam()
   test "a bad batch entry is skipped and the rest is applied":
     waitFor checkBatchSkips()
+  test "the membership is read at start, polled and reported on change":
+    waitFor checkMembership()
+  test "a stop during the first membership read ends the start":
+    waitFor checkMembershipStopDuringStart()
   test "startup rejects missing and mismatched epoch parameters":
     waitFor checkParameters()
   test "request saturation is counted and capacity is recovered":

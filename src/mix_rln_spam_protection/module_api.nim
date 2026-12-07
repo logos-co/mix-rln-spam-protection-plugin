@@ -6,7 +6,7 @@
 {.push raises: [].}
 
 import std/[json, times, tables]
-import chronos, results, metrics
+import chronos, chronicles, results, metrics
 import stew/endians2
 from stew/byteutils import hexToSeqByte
 import libp2p_mix/spam_protection
@@ -51,6 +51,8 @@ type
     publishStopTimeoutMs*: uint64
       ## How long stop waits for in-flight metadata publishes. Zero uses
       ## DefaultPublishStopTimeoutMs.
+    membershipPollMs*: uint64
+      ## How often the membership is read again. Zero uses DefaultMembershipPollMs.
 
   ModuleRlnProtection* = ref object of SpamProtection
     config*: ModuleRlnConfig
@@ -58,6 +60,8 @@ type
     publish: PublishCallback
     metadataLog: NullifierLog
     epochLoop: Future[void]
+    membershipLoop: Future[void]
+    generation: uint64 ## Bumped by stop, so a read that outlives it is dropped.
     running: bool
     nowUnix: proc(): int64 {.gcsafe, raises: [].}
     metadataBatch: seq[ProofMetadataBroadcast]
@@ -133,6 +137,7 @@ proc unixNow(): int64 {.gcsafe, raises: [].} =
   times.getTime().toUnix()
 
 const DefaultPublishStopTimeoutMs* = 2_000'u64
+const DefaultMembershipPollMs* = 30_000'u64
 
 proc new*(
     T: type ModuleRlnProtection, config: ModuleRlnConfig, call: RlnModuleCall
@@ -145,21 +150,25 @@ proc new*(
     return err("Invalid RLN epoch parameters")
   if config.metadataTopic.len == 0:
     return err("RLN coordination topic is required")
+  if config.membershipPollMs > uint64(high(int64)):
+    return err("Invalid RLN membership poll interval")
   if config.maxMetadataBatchEntries == 0 or
       config.maxMetadataBatchEntries > uint64(high(int)):
     return err("Invalid RLN metadata batch size")
   var stored = config
   if stored.publishStopTimeoutMs == 0:
     stored.publishStopTimeoutMs = DefaultPublishStopTimeoutMs
-  return ok(
-    T(
-      config: stored,
-      call: call,
-      proofSize: RateLimitProofByteSize,
-      metadataLog: newNullifierLog(),
-      nowUnix: unixNow,
-    )
+  if stored.membershipPollMs == 0:
+    stored.membershipPollMs = DefaultMembershipPollMs
+  let sp = T(
+    config: stored,
+    call: call,
+    proofSize: RateLimitProofByteSize,
+    epochDuration: chronos.seconds(int64(stored.epochSeconds)),
+    metadataLog: newNullifierLog(),
+    nowUnix: unixNow,
   )
+  return ok(sp)
 
 proc setPublishCallback*(sp: ModuleRlnProtection, publish: PublishCallback) =
   sp.publish = publish
@@ -224,10 +233,50 @@ proc epochNotifications(sp: ModuleRlnProtection) {.async: (raises: [CancelledErr
   while sp.running:
     await sleepAsync(chronos.milliseconds(100))
     let current = sp.epochNow()
-    if current != epoch:
+    # Only forward: a clock stepped back must not announce a spent epoch again.
+    if current > epoch:
       sp.publishBatch()
       epoch = current
       sp.advanceEpoch(epoch)
+
+proc parseMembership*(reply: JsonNode): Result[MixMembership, string] =
+  ## The membership in a `get_membership_state` reply.
+  if reply.isNil or reply.kind != JObject:
+    return err("Invalid membership reply")
+  let state =
+    case reply{"state"}.getStr("")
+    of "active", "grace_period":
+      MixMembershipState.Ready
+    of "unknown", "pending":
+      MixMembershipState.Awaiting
+    of "failed", "expired", "erased_awaits_withdrawal", "erased", "slashed":
+      MixMembershipState.Unusable
+    else:
+      return err("Unknown membership state: " & reply{"state"}.getStr(""))
+  let rateLimit = reply{"rate_limit"}.getBiggestInt(0)
+  # The module grants no proof at rate 0, so a usable membership must carry one.
+  if state == MixMembershipState.Ready and rateLimit <= 0:
+    return err("Usable membership without a positive rate_limit")
+  return ok(MixMembership(state: state, rateLimit: uint64(max(rateLimit, 0))))
+
+proc refreshMembership*(sp: ModuleRlnProtection) {.async: (raises: [CancelledError]).} =
+  ## Reads the membership from the module. An unanswered read keeps the last
+  ## known membership: a backend slow once says nothing about the membership.
+  let generation = sp.generation
+  let reply = (await sp.scopedCall("get_membership_state")).valueOr:
+    debug "Mix membership read got no answer", error
+    return
+  if generation != sp.generation:
+    return
+  let membership = parseMembership(reply).valueOr:
+    warn "Mix membership read gave an unusable answer; keeping the last one", error
+    return
+  sp.setMembership(membership)
+
+proc membershipChecks(sp: ModuleRlnProtection) {.async: (raises: [CancelledError]).} =
+  while sp.running:
+    await sleepAsync(chronos.milliseconds(int64(sp.config.membershipPollMs)))
+    await sp.refreshMembership()
 
 proc start*(
     sp: ModuleRlnProtection
@@ -245,14 +294,25 @@ proc start*(
   if gap.isNil or gap.kind != JInt or
       gap.getBiggestInt(-1) != int64(sp.config.maxEpochGap):
     return err("RLN module max_epoch_gap is missing or does not match the Mix profile")
+  # Read before the first epoch, so cover for a usable membership starts in it.
+  let generation = sp.generation
+  await sp.refreshMembership()
+  if generation != sp.generation:
+    return err("RLN module adapter was stopped while starting")
   sp.running = true
   sp.epochLoop = sp.epochNotifications()
+  sp.membershipLoop = sp.membershipChecks()
   return ok()
 
 proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
   sp.running = false
+  inc sp.generation
+  # A stopped adapter proves nothing.
+  sp.setMembership(MixMembership(state: MixMembershipState.Awaiting))
   if not sp.epochLoop.isNil:
     await sp.epochLoop.cancelAndWait()
+  if not sp.membershipLoop.isNil:
+    await sp.membershipLoop.cancelAndWait()
   sp.publishBatch()
   var inflight = newSeqOfCap[Future[void]](sp.inFlight.len)
   for broadcast in sp.inFlight.values:
