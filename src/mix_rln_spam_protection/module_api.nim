@@ -68,6 +68,8 @@ type
     inFlight: Table[uint64, Future[void]]
     nextPublishId: uint64
     stopTimedOut: bool
+    lastMembershipWarning: string
+      ## Deduplicates repeated unusable membership warnings until a valid reply arrives.
 
 proc decodeField[N: static int](
     obj: JsonNode, key: string
@@ -259,18 +261,26 @@ proc parseMembership*(reply: JsonNode): Result[MixMembership, string] =
     return err("Usable membership without a positive rate_limit")
   return ok(MixMembership(state: state, rateLimit: uint64(max(rateLimit, 0))))
 
-proc refreshMembership*(sp: ModuleRlnProtection) {.async: (raises: [CancelledError]).} =
+proc refreshMembership*(
+    sp: ModuleRlnProtection, warnOnNoAnswer = false
+) {.async: (raises: [CancelledError]).} =
   ## Reads the membership from the module. An unanswered read keeps the last
   ## known membership: a backend slow once says nothing about the membership.
   let generation = sp.generation
   let reply = (await sp.scopedCall("get_membership_state")).valueOr:
-    debug "Mix membership read got no answer", error
+    if warnOnNoAnswer:
+      warn "RLN backend did not answer the Mix membership check", error
+    else:
+      debug "Mix membership read got no answer", error
     return
   if generation != sp.generation:
     return
   let membership = parseMembership(reply).valueOr:
-    warn "Mix membership read gave an unusable answer; keeping the last one", error
+    if sp.lastMembershipWarning != error:
+      sp.lastMembershipWarning = error
+      warn "Mix membership read gave an unusable answer; keeping the last one", error
     return
+  sp.lastMembershipWarning = ""
   sp.setMembership(membership)
 
 proc membershipChecks(sp: ModuleRlnProtection) {.async: (raises: [CancelledError]).} =
@@ -296,7 +306,7 @@ proc start*(
     return err("RLN module max_epoch_gap is missing or does not match the Mix profile")
   # Read before the first epoch, so cover for a usable membership starts in it.
   let generation = sp.generation
-  await sp.refreshMembership()
+  await sp.refreshMembership(warnOnNoAnswer = true)
   if generation != sp.generation:
     return err("RLN module adapter was stopped while starting")
   sp.running = true
@@ -307,6 +317,7 @@ proc start*(
 proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
   sp.running = false
   inc sp.generation
+  sp.lastMembershipWarning = ""
   # A stopped adapter proves nothing.
   sp.setMembership(MixMembership(state: MixMembershipState.Awaiting))
   if not sp.epochLoop.isNil:
