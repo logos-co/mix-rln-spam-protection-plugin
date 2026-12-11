@@ -19,7 +19,7 @@ requires "protobuf_serialization >= 0.6.2"
 
 # Keep the plugin and standalone Mix facade on compatible libp2p/Mix APIs.
 requires "libp2p >= 2.4.0"
-requires "https://github.com/logos-co/nim-libp2p-mix#9161286910b21904712ea25c011a5ff68ebff09c"
+requires "https://github.com/logos-co/nim-libp2p-mix#5732f63ea1549efaef12f0217b92c5843db4678f"
 
 # Tasks
 task test, "Run tests that do not require librln":
