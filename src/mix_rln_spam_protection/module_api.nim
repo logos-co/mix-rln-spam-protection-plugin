@@ -58,11 +58,6 @@ type
       ## DefaultPublishStopTimeoutMs.
     membershipPollMs*: uint64
       ## How often the membership is read again. Zero uses DefaultMembershipPollMs.
-    releaseMessageIds*: bool
-      ## True when the host routes `release_message_id` to rln_module 0.20.3 or
-      ## later. Mix then hands back the message ids of packets that never left
-      ## this node, and cover proofs are made ahead of their send. False, the
-      ## zero value, keeps every allocated id spent and proves cover at send.
 
   ModuleRlnProtection* = ref object of SpamProtection
     config*: ModuleRlnConfig
@@ -79,7 +74,9 @@ type
     nextPublishId: uint64
     releases: Table[uint64, Future[void]]
     nextReleaseId: uint64
-    missingReservationWarned: bool
+    reservesIds: bool
+      ## The last proof reply carried a reservation (rln_module 0.20.3 or
+      ## later), so its ids can be released and cover can be proved ahead.
     stopTimedOut: bool
     lastMembershipWarning: string
       ## Deduplicates repeated unusable membership warnings until a valid reply arrives.
@@ -329,6 +326,7 @@ proc start*(
 
 proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
   sp.running = false
+  sp.reservesIds = false
   inc sp.generation
   sp.lastMembershipWarning = ""
   # A stopped adapter proves nothing.
@@ -377,19 +375,16 @@ proc releaseToken(
     sp: ModuleRlnProtection, response: JsonNode, epoch: uint64
 ): seq[byte] =
   ## The `reservation` of a proof reply (rln_module 0.20.3) as a Mix proof
-  ## token. Empty when releases are off or the reply has no usable reservation.
-  if not sp.config.releaseMessageIds:
-    return @[]
+  ## token. Empty when the reply has no usable reservation: the id stays spent.
   let reservation = response{"reservation"}
   let reservedEpoch = reservation{"epoch"}
   let messageId = reservation{"message_id"}
   if reservedEpoch.isNil or reservedEpoch.kind != JInt or messageId.isNil or
       messageId.kind != JInt or reservedEpoch.getBiggestInt() < 0 or
       uint64(reservedEpoch.getBiggestInt()) != epoch or messageId.getBiggestInt() < 0:
-    if not sp.missingReservationWarned:
-      sp.missingReservationWarned = true
-      warn "RLN module proof reply has no usable reservation; message ids stay spent"
+    sp.reservesIds = false
     return @[]
+  sp.reservesIds = true
   @(toBytesLE(epoch)) & @(toBytesLE(uint64(messageId.getBiggestInt())))
 
 method generateProofAsync*(
@@ -426,8 +421,9 @@ method generateProofAsync*(
   return await sp.generateProofAsync(bindingData, sp.epochNow())
 
 method precomputeCoverProofs*(sp: ModuleRlnProtection): bool {.gcsafe, raises: [].} =
-  ## A discarded precomputed cover packet must give its id back.
-  sp.config.releaseMessageIds
+  ## A discarded precomputed cover packet must give its id back, so cover is
+  ## proved ahead only while the backend reserves ids.
+  sp.reservesIds
 
 proc tokenEpoch(token: seq[byte]): uint64 =
   uint64.fromBytesLE(token.toOpenArray(0, 7))
@@ -460,7 +456,7 @@ method reclaimProofToken*(
 ) {.gcsafe, raises: [].} =
   ## Mix calls this only for a packet that never left this node. The module
   ## checks the id again, so a release it refuses only keeps the id spent.
-  if not sp.config.releaseMessageIds or not sp.running or token.len != ReleaseTokenSize:
+  if not sp.running or token.len != ReleaseTokenSize:
     return
   let epoch = token.tokenEpoch
   if epoch != sp.epochNow():

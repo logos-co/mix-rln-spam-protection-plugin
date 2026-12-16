@@ -804,8 +804,7 @@ proc releaseCount(outcome: string): float64 =
 proc checkReleases() {.async.} =
   testNow = 1_700_000_000
   let epoch = uint64(testNow) div 10
-  var config = moduleConfig()
-  config.releaseMessageIds = true
+  let config = moduleConfig()
   let backend = ReleaseBackend(reservation: true)
   let sp = ModuleRlnProtection.new(config, releaseCall(backend)).tryGet()
   sp.setNowUnix(testClock)
@@ -816,10 +815,12 @@ proc checkReleases() {.async.} =
   check (await sp.start()).isOk
   defer:
     await sp.stop()
-  check sp.precomputeCoverProofs()
+  # Cover is proved at send until a reply shows the backend reserves ids.
+  check not sp.precomputeCoverProofs()
 
   # A reserved id goes back to the module with the scope, epoch and id.
   discard (await sp.generateProofAsync(@[1.byte])).tryGet()
+  check sp.precomputeCoverProofs()
   let proof = (await sp.generateProofAsync(@[2.byte])).tryGet()
   check proof.token.len == 16
   check sp.isProofTokenValid(proof.token)
@@ -855,12 +856,14 @@ proc checkReleases() {.async.} =
   await sleepAsync(chronos.milliseconds(20))
   check backend.released.len == 2
 
-  # A reply without a usable reservation gives no token, so nothing to release.
+  # A reply without a usable reservation gives no token and stops precompute.
   backend.reservation = false
   check (await sp.generateProofAsync(@[3.byte])).tryGet().token.len == 0
+  check not sp.precomputeCoverProofs()
   backend.reservation = true
   backend.reservedEpochOffset = 1
   check (await sp.generateProofAsync(@[3.byte])).tryGet().token.len == 0
+  check not sp.precomputeCoverProofs()
   backend.reservedEpochOffset = 0
 
   # stop cancels a release still waiting for the module.
@@ -873,13 +876,14 @@ proc checkReleases() {.async.} =
   await sp.stop()
   check Moment.now() - stopping < chronos.seconds(5)
   check releaseCount("cancelled") == cancelled + 1
-  # A stopped adapter sends nothing.
+  # A stopped adapter sends nothing and forgets the backend's reservations.
+  check not sp.precomputeCoverProofs()
   sp.reclaimProofToken(pending.token)
   check backend.released.len == 2
 
-proc checkReleasesOff() {.async.} =
+proc checkOlderBackend() {.async.} =
   testNow = 1_700_000_000
-  let backend = ReleaseBackend(reservation: true)
+  let backend = ReleaseBackend(reservation: false)
   let sp = ModuleRlnProtection.new(moduleConfig(), releaseCall(backend)).tryGet()
   sp.setNowUnix(testClock)
   sp.setPublishCallback(
@@ -889,19 +893,17 @@ proc checkReleasesOff() {.async.} =
   check (await sp.start()).isOk
   defer:
     await sp.stop()
-  check not sp.precomputeCoverProofs()
-  # The backend reserves, but the host does not route releases: keep ids spent.
-  check (await sp.generateProofAsync(@[1.byte])).tryGet().token.len == 0
-  let epoch = uint64(testNow) div 10
-  sp.reclaimProofToken(@(toBytesLE(epoch)) & @(toBytesLE(0'u64)))
-  await sleepAsync(chronos.milliseconds(20))
+  # A backend before 0.20.3 keeps every id spent: no token, cover proved at send.
+  for i in 0 ..< 2:
+    check (await sp.generateProofAsync(@[byte(i)])).tryGet().token.len == 0
+    check not sp.precomputeCoverProofs()
   check backend.released.len == 0
 
 suite "Shared RLN module adapter":
   test "reclaimed tokens release their message id in the current epoch only":
     waitFor checkReleases()
-  test "with releases off, proofs carry no token and nothing is released":
-    waitFor checkReleasesOff()
+  test "a backend without reservations gives no token and no precompute":
+    waitFor checkOlderBackend()
   test "metadata batch roundtrip rejects a bare entry":
     var entry: ProofMetadataBroadcast
     entry.nullifier[0] = 1

@@ -50,29 +50,29 @@ coordination channel; Logos Mixnet requires RLN-protected Relay. Registry member
 synchronization belongs to the backend, so this mode does not gossip membership
 announcements.
 
-By default every message id the backend allocates stays spent, including
-after cancellation or a failed send. Proof replies give Mix no token, so Mix
-keeps the slot too. Cover precomputation prepares Sphinx packets without
-spending backend quota, and a proof is generated when a cover packet is sent.
+With a backend before rln_module 0.20.3, every message id the backend
+allocates stays spent, including after cancellation or a failed send. Proof
+replies give Mix no token, so Mix keeps the slot too. Cover precomputation
+prepares Sphinx packets without spending backend quota, and a proof is
+generated when a cover packet is sent.
 
-With rln_module 0.20.3 or later, the host can route `release_message_id` and
-set `releaseMessageIds`. The adapter then turns the `reservation` in each proof
-reply into a 16-byte token (epoch, then message id, both u64 little-endian).
+rln_module 0.20.3 adds a `reservation` to each proof reply. The adapter turns
+it into a 16-byte token (epoch, then message id, both u64 little-endian).
 When Mix reclaims a packet that never left this node, the adapter sends
 `release_message_id(registry_id, rln_identifier_hex, epoch, message_id)` with
 integer epoch and id, without waiting for it. The backend reuses the id for the
 next proof in that epoch. Only current-epoch tokens are sent. The backend checks
 the epoch, the allocation and double releases again, so a refused release only
-keeps the id spent. With releases on, Mix also proves cover packets during
-precomputation. A discarded precomputed packet gives its id back. Shutdown
-cancels releases still in flight. A reply with no usable reservation gives no
-token, and the adapter warns once.
+keeps the id spent. While the last proof reply carried a reservation, Mix
+also proves cover packets during precomputation, and a discarded precomputed
+packet gives its id back. A reply with no usable reservation gives no token and
+turns precomputation off again. Shutdown cancels releases still in flight.
 
-Set `releaseMessageIds` only when the host routes the method. A backend that
-reserves ids behind a host that answers `unknown method` would burn the id of
-every discarded precomputed cover packet. A proof request Mix cancels while the
-backend is working still spends its id, because the reply never reaches the
-adapter.
+A host must route `release_message_id` in the same change that brings in this
+adapter. A backend that reserves ids behind a host that answers
+`unknown method` burns the id of every discarded precomputed cover packet. A
+proof request Mix cancels while the backend is working still spends its id,
+because the reply never reaches the adapter.
 
 `module_transport` supplies the standalone FFI's request correlation: at most
 64 pending requests, bounded waits, first response wins, and rejection of
