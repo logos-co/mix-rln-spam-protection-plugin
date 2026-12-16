@@ -34,7 +34,7 @@ const MaxMetadataBatchEntries* = 500
   ## One entry is about 173 bytes. 500 stays under Waku's 150 KiB message limit.
 
 const ReleaseTokenSize = 16
-  ## Proof token when releases are on: epoch then message_id, both u64 LE.
+  ## Proof token for a reserved id: epoch then message_id, both u64 LE.
 
 type
   RlnModuleCall* = proc(
