@@ -1,6 +1,5 @@
 import std/[json, strutils]
 import chronos, results, unittest2, metrics
-import stew/endians2
 import
   ../src/mix_rln_spam_protection/[module_api, module_transport, types, codec, protobuf]
 
@@ -93,12 +92,14 @@ proc checkAdapter() {.async.} =
   check not pending.finished
   let proof = (await pending).tryGet()
   check proof.proof.len == 301
+  # Releases are off: the id stays spent, so Mix gets no token to reclaim.
+  check proof.token.len == 0
   check sp.isProofTokenValid(proof.token)
   let base: SpamProtection = sp
   let selectedEpoch = 42'u64
   let explicitProof =
     (await base.generateProofAsync(@[1.byte, 2, 3], selectedEpoch)).tryGet()
-  check uint64.fromBytesLE(explicitProof.token.toOpenArray(0, 7)) == selectedEpoch
+  check explicitProof.token.len == 0
   check generatedTimestamp == selectedEpoch * config.epochSeconds
   check (await base.generateProofAsync(@[], high(uint64))).isErr
   check generated == 2
@@ -741,7 +742,166 @@ proc checkLatency() {.async.} =
     mode = "envelope"
     check (await sp.scopedCall(operation)).isErr
 
+type ReleaseBackend = ref object
+  nextId: int
+  reservation: bool
+  reservedEpochOffset: int
+  refuse: bool
+  hang: bool
+  released: seq[JsonNode]
+
+proc releaseCall(
+    b: ReleaseBackend
+): proc(methodName: string, args: JsonNode): Future[Result[JsonNode, string]] {.
+  async: (raises: [CancelledError])
+.} =
+  result = proc(
+      methodName: string, args: JsonNode
+  ): Future[Result[JsonNode, string]] {.async: (raises: [CancelledError]).} =
+    case methodName
+    of "get_registry_parameters":
+      return ok(%*{"epoch_size_sec": 10, "max_epoch_gap": 3})
+    of "get_membership_state":
+      return ok(%*{"state": "active", "rate_limit": 20})
+    of "generate_proof":
+      let epoch =
+        try:
+          parseBiggestUInt(args[3].getStr()) div 10
+        except ValueError:
+          return err("Invalid timestamp")
+      var reply = %*{
+        "proof": "00".repeat(128),
+        "root": "01".repeat(32),
+        "epoch": epochField(epoch).toHex(),
+        "share_x": "02".repeat(32),
+        "share_y": "03".repeat(32),
+        "nullifier": "04".repeat(32),
+      }
+      if b.reservation:
+        reply["reservation"] = %*{
+          "registry_id": args[0].getStr(),
+          "rln_identifier": args[1].getStr(),
+          "membership_hash": "06".repeat(32),
+          "epoch": int64(epoch) + b.reservedEpochOffset,
+          "message_id": b.nextId,
+        }
+      inc b.nextId
+      return ok(%*{"success": true, "value": reply})
+    of "release_message_id":
+      if b.hang:
+        await sleepAsync(chronos.seconds(30))
+      b.released.add(args)
+      if b.refuse:
+        return ok(%*{"success": false, "error": {"kind": "already_released"}})
+      return ok(%*{"success": true, "value": {"released": true}})
+    else:
+      return err("Unexpected method: " & methodName)
+
+proc releaseCount(outcome: string): float64 =
+  mix_rln_module_message_id_releases.inc(0, labelValues = [outcome])
+  mix_rln_module_message_id_releases.value([outcome])
+
+proc checkReleases() {.async.} =
+  testNow = 1_700_000_000
+  let epoch = uint64(testNow) div 10
+  var config = moduleConfig()
+  config.releaseMessageIds = true
+  let backend = ReleaseBackend(reservation: true)
+  let sp = ModuleRlnProtection.new(config, releaseCall(backend)).tryGet()
+  sp.setNowUnix(testClock)
+  sp.setPublishCallback(
+    proc(topic: string, payload: seq[byte]): Future[Result[void, string]] {.async.} =
+      return ok()
+  )
+  check (await sp.start()).isOk
+  defer:
+    await sp.stop()
+  check sp.precomputeCoverProofs()
+
+  # A reserved id goes back to the module with the scope, epoch and id.
+  discard (await sp.generateProofAsync(@[1.byte])).tryGet()
+  let proof = (await sp.generateProofAsync(@[2.byte])).tryGet()
+  check proof.token.len == 16
+  check sp.isProofTokenValid(proof.token)
+  let released = releaseCount("released")
+  sp.reclaimProofToken(proof.token)
+  waitUntil(backend.released.len == 1)
+  let args = backend.released[0]
+  check args.len == 4
+  check args[0].getStr() == config.registryId
+  check args[1].getStr() == config.rlnIdentifierHex
+  check args[2].kind == JInt and uint64(args[2].getBiggestInt()) == epoch
+  check args[3].kind == JInt and args[3].getBiggestInt() == 1
+  waitUntil(releaseCount("released") == released + 1)
+
+  # A release the module refuses is counted; the id stays spent.
+  backend.refuse = true
+  let refused = releaseCount("refused")
+  sp.reclaimProofToken(proof.token)
+  waitUntil(releaseCount("refused") == refused + 1)
+  backend.refuse = false
+
+  # Malformed tokens are dropped without a call.
+  sp.reclaimProofToken(@[])
+  sp.reclaimProofToken(proof.token[0 ..< 8])
+  check not sp.isProofTokenValid(proof.token[0 ..< 8])
+
+  # A token from an ended epoch is never sent: the module releases only now.
+  testNow += 10
+  check not sp.isProofTokenValid(proof.token)
+  let stale = releaseCount("stale_epoch")
+  sp.reclaimProofToken(proof.token)
+  check releaseCount("stale_epoch") == stale + 1
+  await sleepAsync(chronos.milliseconds(20))
+  check backend.released.len == 2
+
+  # A reply without a usable reservation gives no token, so nothing to release.
+  backend.reservation = false
+  check (await sp.generateProofAsync(@[3.byte])).tryGet().token.len == 0
+  backend.reservation = true
+  backend.reservedEpochOffset = 1
+  check (await sp.generateProofAsync(@[3.byte])).tryGet().token.len == 0
+  backend.reservedEpochOffset = 0
+
+  # stop cancels a release still waiting for the module.
+  backend.hang = true
+  let pending = (await sp.generateProofAsync(@[4.byte])).tryGet()
+  let cancelled = releaseCount("cancelled")
+  sp.reclaimProofToken(pending.token)
+  await sleepAsync(chronos.milliseconds(10))
+  let stopping = Moment.now()
+  await sp.stop()
+  check Moment.now() - stopping < chronos.seconds(5)
+  check releaseCount("cancelled") == cancelled + 1
+  # A stopped adapter sends nothing.
+  sp.reclaimProofToken(pending.token)
+  check backend.released.len == 2
+
+proc checkReleasesOff() {.async.} =
+  testNow = 1_700_000_000
+  let backend = ReleaseBackend(reservation: true)
+  let sp = ModuleRlnProtection.new(moduleConfig(), releaseCall(backend)).tryGet()
+  sp.setNowUnix(testClock)
+  sp.setPublishCallback(
+    proc(topic: string, payload: seq[byte]): Future[Result[void, string]] {.async.} =
+      return ok()
+  )
+  check (await sp.start()).isOk
+  defer:
+    await sp.stop()
+  check not sp.precomputeCoverProofs()
+  # The backend reserves, but the host does not route releases: keep ids spent.
+  check (await sp.generateProofAsync(@[1.byte])).tryGet().token.len == 0
+  let epoch = uint64(testNow) div 10
+  sp.reclaimProofToken(@(toBytesLE(epoch)) & @(toBytesLE(0'u64)))
+  await sleepAsync(chronos.milliseconds(20))
+  check backend.released.len == 0
+
 suite "Shared RLN module adapter":
+  test "reclaimed tokens release their message id in the current epoch only":
+    waitFor checkReleases()
+  test "with releases off, proofs carry no token and nothing is released":
+    waitFor checkReleasesOff()
   test "metadata batch roundtrip rejects a bare entry":
     var entry: ProofMetadataBroadcast
     entry.nullifier[0] = 1
