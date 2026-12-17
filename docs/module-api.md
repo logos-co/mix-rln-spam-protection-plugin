@@ -52,9 +52,7 @@ announcements.
 
 With a backend before rln_module 0.20.3, every message id the backend
 allocates stays spent, including after cancellation or a failed send. Proof
-replies give Mix no token, so Mix keeps the slot too. Cover precomputation
-prepares Sphinx packets without spending backend quota, and a proof is
-generated when a cover packet is sent.
+replies give Mix no token, so Mix keeps the slot too.
 
 rln_module 0.20.3 adds a `reservation` to each proof reply. The adapter turns
 it into a 16-byte token (epoch, then message id, both u64 little-endian).
@@ -63,14 +61,21 @@ When Mix reclaims a packet that never left this node, the adapter sends
 integer epoch and id, without waiting for it. The backend reuses the id for the
 next proof in that epoch. Only current-epoch tokens are sent. The backend checks
 the epoch, the allocation and double releases again, so a refused release only
-keeps the id spent. While the last proof reply carried a reservation, Mix
-also proves cover packets during precomputation, and a discarded precomputed
-packet gives its id back. A reply with no usable reservation gives no token and
-turns precomputation off again. Shutdown cancels releases still in flight.
+keeps the id spent. A reply with no usable reservation gives no token.
+Shutdown cancels releases still in flight.
+
+By default, cover precomputation prepares Sphinx packets without a proof, and
+the proof is generated when a cover packet is sent. `precomputeCoverProofs`
+in `ModuleRlnConfig` (default off) proves cover packets during precomputation
+instead. It is fixed when the adapter is built, because Mix asks once when it
+builds a cover packet and again when it sends it. With reservations, a
+discarded precomputed packet gives its id back. Without them it keeps the id
+spent. The pre-send hold already overlaps the proof, so the option only saves
+time when a proof outlasts the hold.
 
 A host must route `release_message_id` in the same change that brings in this
 adapter. A backend that reserves ids behind a host that answers
-`unknown method` burns the id of every discarded precomputed cover packet. A
+`unknown method` burns the id of every packet Mix reclaims. A
 proof request Mix cancels while the backend is working still spends its id,
 because the reply never reaches the adapter.
 

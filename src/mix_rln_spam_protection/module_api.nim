@@ -58,6 +58,11 @@ type
       ## DefaultPublishStopTimeoutMs.
     membershipPollMs*: uint64
       ## How often the membership is read again. Zero uses DefaultMembershipPollMs.
+    precomputeCoverProofs*: bool
+      ## Prove cover packets when Mix builds them instead of when it sends them.
+      ## Off by default. Fixed for the adapter's life, because Mix reads it at
+      ## build and again at send. With a backend that returns no reservation,
+      ## a discarded precomputed packet keeps its message id spent.
 
   ModuleRlnProtection* = ref object of SpamProtection
     config*: ModuleRlnConfig
@@ -74,8 +79,6 @@ type
     nextPublishId: uint64
     releases: Table[uint64, Future[void]]
     nextReleaseId: uint64
-    reservesIds: bool
-      ## The last proof reply carried a reservation (rln_module >= 0.20.3).
     stopTimedOut: bool
     lastMembershipWarning: string
       ## Deduplicates repeated unusable membership warnings until a valid reply arrives.
@@ -325,7 +328,6 @@ proc start*(
 
 proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
   sp.running = false
-  sp.reservesIds = false
   inc sp.generation
   sp.lastMembershipWarning = ""
   # A stopped adapter proves nothing.
@@ -369,9 +371,7 @@ proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
   await cancelAndWait(inflight)
   sp.stopTimedOut = false
 
-proc releaseToken(
-    sp: ModuleRlnProtection, response: JsonNode, epoch: uint64
-): seq[byte] =
+proc releaseToken(response: JsonNode, epoch: uint64): seq[byte] =
   ## Empty when the reply has no usable reservation: the id stays spent.
   let reservation = response{"reservation"}
   let reservedEpoch = reservation{"epoch"}
@@ -379,9 +379,7 @@ proc releaseToken(
   if reservedEpoch.isNil or reservedEpoch.kind != JInt or messageId.isNil or
       messageId.kind != JInt or reservedEpoch.getBiggestInt() < 0 or
       uint64(reservedEpoch.getBiggestInt()) != epoch or messageId.getBiggestInt() < 0:
-    sp.reservesIds = false
     return @[]
-  sp.reservesIds = true
   @(toBytesLE(epoch)) & @(toBytesLE(uint64(messageId.getBiggestInt())))
 
 method generateProofAsync*(
@@ -409,7 +407,7 @@ method generateProofAsync*(
   let encoded = proof.toBytes()
   discard RateLimitProof.decode(encoded).valueOr:
     return err("RLN backend returned a malformed proof: " & $error)
-  return ok(ProofResult(proof: encoded, token: sp.releaseToken(response, epoch)))
+  return ok(ProofResult(proof: encoded, token: releaseToken(response, epoch)))
 
 method generateProofAsync*(
     sp: ModuleRlnProtection, bindingData: seq[byte]
@@ -417,8 +415,8 @@ method generateProofAsync*(
   return await sp.generateProofAsync(bindingData, sp.epochNow())
 
 method precomputeCoverProofs*(sp: ModuleRlnProtection): bool {.gcsafe, raises: [].} =
-  ## A discarded precomputed packet must give its id back.
-  sp.reservesIds
+  ## Mix reads this at build and at send, so it must not change while running.
+  sp.config.precomputeCoverProofs
 
 proc tokenEpoch(token: seq[byte]): uint64 =
   uint64.fromBytesLE(token.toOpenArray(0, 7))

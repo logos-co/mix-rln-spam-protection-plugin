@@ -817,7 +817,8 @@ proc checkReleases() {.async.} =
   check not sp.precomputeCoverProofs()
 
   discard (await sp.generateProofAsync(@[1.byte])).tryGet()
-  check sp.precomputeCoverProofs()
+  # A reservation in the reply must not switch precompute on mid-run.
+  check not sp.precomputeCoverProofs()
   let proof = (await sp.generateProofAsync(@[2.byte])).tryGet()
   check proof.token.len == 16
   check sp.isProofTokenValid(proof.token)
@@ -852,11 +853,9 @@ proc checkReleases() {.async.} =
 
   backend.reservation = false
   check (await sp.generateProofAsync(@[3.byte])).tryGet().token.len == 0
-  check not sp.precomputeCoverProofs()
   backend.reservation = true
   backend.reservedEpochOffset = 1
   check (await sp.generateProofAsync(@[3.byte])).tryGet().token.len == 0
-  check not sp.precomputeCoverProofs()
   backend.reservedEpochOffset = 0
 
   backend.hang = true
@@ -868,7 +867,6 @@ proc checkReleases() {.async.} =
   await sp.stop()
   check Moment.now() - stopping < chronos.seconds(5)
   check releaseCount("cancelled") == cancelled + 1
-  check not sp.precomputeCoverProofs()
   sp.reclaimProofToken(pending.token)
   check backend.released.len == 2
 
@@ -886,14 +884,38 @@ proc checkOlderBackend() {.async.} =
     await sp.stop()
   for i in 0 ..< 2:
     check (await sp.generateProofAsync(@[byte(i)])).tryGet().token.len == 0
-    check not sp.precomputeCoverProofs()
   check backend.released.len == 0
+
+proc checkPrecomputeOptIn() {.async.} =
+  ## Fixed by config, whatever the backend replies, so Mix sees the same
+  ## answer when it builds a cover packet and when it sends it.
+  testNow = 1_700_000_000
+  for reservation in [false, true]:
+    var config = moduleConfig()
+    config.precomputeCoverProofs = true
+    let backend = ReleaseBackend(reservation: reservation)
+    let sp = ModuleRlnProtection.new(config, releaseCall(backend)).tryGet()
+    sp.setNowUnix(testClock)
+    sp.setPublishCallback(
+      proc(topic: string, payload: seq[byte]): Future[Result[void, string]] {.async.} =
+        return ok()
+    )
+    check sp.precomputeCoverProofs()
+    check (await sp.start()).isOk
+    check sp.precomputeCoverProofs()
+    let token = (await sp.generateProofAsync(@[1.byte])).tryGet().token
+    check token.len == (if reservation: 16 else: 0)
+    check sp.precomputeCoverProofs()
+    await sp.stop()
+    check sp.precomputeCoverProofs()
 
 suite "Shared RLN module adapter":
   test "reclaimed tokens release their message id in the current epoch only":
     waitFor checkReleases()
-  test "a backend without reservations gives no token and no precompute":
+  test "a backend without reservations gives no token":
     waitFor checkOlderBackend()
+  test "cover precompute is a fixed opt-in, independent of reservations":
+    waitFor checkPrecomputeOptIn()
   test "metadata batch roundtrip rejects a bare entry":
     var entry: ProofMetadataBroadcast
     entry.nullifier[0] = 1
