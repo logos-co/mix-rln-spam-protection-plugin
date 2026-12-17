@@ -92,7 +92,6 @@ proc checkAdapter() {.async.} =
   check not pending.finished
   let proof = (await pending).tryGet()
   check proof.proof.len == 301
-  # Releases are off: the id stays spent, so Mix gets no token to reclaim.
   check proof.token.len == 0
   check sp.isProofTokenValid(proof.token)
   let base: SpamProtection = sp
@@ -815,10 +814,8 @@ proc checkReleases() {.async.} =
   check (await sp.start()).isOk
   defer:
     await sp.stop()
-  # Cover is proved at send until a reply shows the backend reserves ids.
   check not sp.precomputeCoverProofs()
 
-  # A reserved id goes back to the module with the scope, epoch and id.
   discard (await sp.generateProofAsync(@[1.byte])).tryGet()
   check sp.precomputeCoverProofs()
   let proof = (await sp.generateProofAsync(@[2.byte])).tryGet()
@@ -835,19 +832,16 @@ proc checkReleases() {.async.} =
   check args[3].kind == JInt and args[3].getBiggestInt() == 1
   waitUntil(releaseCount("released") == released + 1)
 
-  # A release the module refuses is counted; the id stays spent.
   backend.refuse = true
   let refused = releaseCount("refused")
   sp.reclaimProofToken(proof.token)
   waitUntil(releaseCount("refused") == refused + 1)
   backend.refuse = false
 
-  # Malformed tokens are dropped without a call.
   sp.reclaimProofToken(@[])
   sp.reclaimProofToken(proof.token[0 ..< 8])
   check not sp.isProofTokenValid(proof.token[0 ..< 8])
 
-  # A token from an ended epoch is never sent: the module releases only now.
   testNow += 10
   check not sp.isProofTokenValid(proof.token)
   let stale = releaseCount("stale_epoch")
@@ -856,7 +850,6 @@ proc checkReleases() {.async.} =
   await sleepAsync(chronos.milliseconds(20))
   check backend.released.len == 2
 
-  # A reply without a usable reservation gives no token and stops precompute.
   backend.reservation = false
   check (await sp.generateProofAsync(@[3.byte])).tryGet().token.len == 0
   check not sp.precomputeCoverProofs()
@@ -866,7 +859,6 @@ proc checkReleases() {.async.} =
   check not sp.precomputeCoverProofs()
   backend.reservedEpochOffset = 0
 
-  # stop cancels a release still waiting for the module.
   backend.hang = true
   let pending = (await sp.generateProofAsync(@[4.byte])).tryGet()
   let cancelled = releaseCount("cancelled")
@@ -876,7 +868,6 @@ proc checkReleases() {.async.} =
   await sp.stop()
   check Moment.now() - stopping < chronos.seconds(5)
   check releaseCount("cancelled") == cancelled + 1
-  # A stopped adapter sends nothing and forgets the backend's reservations.
   check not sp.precomputeCoverProofs()
   sp.reclaimProofToken(pending.token)
   check backend.released.len == 2
@@ -893,7 +884,6 @@ proc checkOlderBackend() {.async.} =
   check (await sp.start()).isOk
   defer:
     await sp.stop()
-  # A backend before 0.20.3 keeps every id spent: no token, cover proved at send.
   for i in 0 ..< 2:
     check (await sp.generateProofAsync(@[byte(i)])).tryGet().token.len == 0
     check not sp.precomputeCoverProofs()

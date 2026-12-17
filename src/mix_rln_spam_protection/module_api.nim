@@ -75,8 +75,7 @@ type
     releases: Table[uint64, Future[void]]
     nextReleaseId: uint64
     reservesIds: bool
-      ## The last proof reply carried a reservation (rln_module 0.20.3 or
-      ## later), so its ids can be released and cover can be proved ahead.
+      ## The last proof reply carried a reservation (rln_module >= 0.20.3).
     stopTimedOut: bool
     lastMembershipWarning: string
       ## Deduplicates repeated unusable membership warnings until a valid reply arrives.
@@ -335,7 +334,6 @@ proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
     await sp.epochLoop.cancelAndWait()
   if not sp.membershipLoop.isNil:
     await sp.membershipLoop.cancelAndWait()
-  # A release left unsent only keeps its id spent, as before releases existed.
   var releases = newSeqOfCap[Future[void]](sp.releases.len)
   for release in sp.releases.values:
     releases.add(release)
@@ -374,8 +372,7 @@ proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
 proc releaseToken(
     sp: ModuleRlnProtection, response: JsonNode, epoch: uint64
 ): seq[byte] =
-  ## The `reservation` of a proof reply (rln_module 0.20.3) as a Mix proof
-  ## token. Empty when the reply has no usable reservation: the id stays spent.
+  ## Empty when the reply has no usable reservation: the id stays spent.
   let reservation = response{"reservation"}
   let reservedEpoch = reservation{"epoch"}
   let messageId = reservation{"message_id"}
@@ -412,7 +409,6 @@ method generateProofAsync*(
   let encoded = proof.toBytes()
   discard RateLimitProof.decode(encoded).valueOr:
     return err("RLN backend returned a malformed proof: " & $error)
-  # No token means the id stays spent: Mix then keeps the packet's slot too.
   return ok(ProofResult(proof: encoded, token: sp.releaseToken(response, epoch)))
 
 method generateProofAsync*(
@@ -421,8 +417,7 @@ method generateProofAsync*(
   return await sp.generateProofAsync(bindingData, sp.epochNow())
 
 method precomputeCoverProofs*(sp: ModuleRlnProtection): bool {.gcsafe, raises: [].} =
-  ## A discarded precomputed cover packet must give its id back, so cover is
-  ## proved ahead only while the backend reserves ids.
+  ## A discarded precomputed packet must give its id back.
   sp.reservesIds
 
 proc tokenEpoch(token: seq[byte]): uint64 =
@@ -444,7 +439,6 @@ proc releaseMessageId(
     if released.isOk:
       mix_rln_module_message_id_releases.inc(labelValues = ["released"])
     else:
-      # The module refuses a release it cannot prove safe; the id stays spent.
       mix_rln_module_message_id_releases.inc(labelValues = ["refused"])
       debug "RLN module kept a message id spent",
         epoch, messageId, error = released.error
@@ -454,13 +448,11 @@ proc releaseMessageId(
 method reclaimProofToken*(
     sp: ModuleRlnProtection, token: seq[byte]
 ) {.gcsafe, raises: [].} =
-  ## Mix calls this only for a packet that never left this node. The module
-  ## checks the id again, so a release it refuses only keeps the id spent.
+  ## Mix calls this only for a packet that never left this node.
   if not sp.running or token.len != ReleaseTokenSize:
     return
   let epoch = token.tokenEpoch
   if epoch != sp.epochNow():
-    # The module releases only in the current epoch.
     mix_rln_module_message_id_releases.inc(labelValues = ["stale_epoch"])
     return
   let messageId = uint64.fromBytesLE(token.toOpenArray(8, 15))
