@@ -27,9 +27,14 @@ declarePublicHistogram mix_rln_module_proof_seconds,
   "Module proof call latency including transport and backend queueing",
   labels = ["operation", "outcome"],
   buckets = [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 80.0]
+declarePublicCounter mix_rln_module_message_id_releases,
+  "Reclaimed proof tokens handed back to the RLN module", labels = ["outcome"]
 
 const MaxMetadataBatchEntries* = 500
   ## One entry is about 173 bytes. 500 stays under Waku's 150 KiB message limit.
+
+const ReleaseTokenSize = 16
+  ## Proof token for a reserved id: epoch then message_id, both u64 LE.
 
 type
   RlnModuleCall* = proc(
@@ -53,6 +58,11 @@ type
       ## DefaultPublishStopTimeoutMs.
     membershipPollMs*: uint64
       ## How often the membership is read again. Zero uses DefaultMembershipPollMs.
+    precomputeCoverProofs*: bool
+      ## Prove cover packets when Mix builds them instead of when it sends them.
+      ## Off by default. Fixed for the adapter's life, because Mix reads it at
+      ## build and again at send. With a backend that returns no reservation,
+      ## a discarded precomputed packet keeps its message id spent.
 
   ModuleRlnProtection* = ref object of SpamProtection
     config*: ModuleRlnConfig
@@ -67,6 +77,8 @@ type
     metadataBatch: seq[ProofMetadataBroadcast]
     inFlight: Table[uint64, Future[void]]
     nextPublishId: uint64
+    releases: Table[uint64, Future[void]]
+    nextReleaseId: uint64
     stopTimedOut: bool
     lastMembershipWarning: string
       ## Deduplicates repeated unusable membership warnings until a valid reply arrives.
@@ -324,6 +336,11 @@ proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
     await sp.epochLoop.cancelAndWait()
   if not sp.membershipLoop.isNil:
     await sp.membershipLoop.cancelAndWait()
+  var releases = newSeqOfCap[Future[void]](sp.releases.len)
+  for release in sp.releases.values:
+    releases.add(release)
+  sp.releases.clear()
+  await cancelAndWait(releases)
   sp.publishBatch()
   var inflight = newSeqOfCap[Future[void]](sp.inFlight.len)
   for broadcast in sp.inFlight.values:
@@ -354,6 +371,17 @@ proc stop*(sp: ModuleRlnProtection) {.async: (raises: []).} =
   await cancelAndWait(inflight)
   sp.stopTimedOut = false
 
+proc releaseToken(response: JsonNode, epoch: uint64): seq[byte] =
+  ## Empty when the reply has no usable reservation: the id stays spent.
+  let reservation = response{"reservation"}
+  let reservedEpoch = reservation{"epoch"}
+  let messageId = reservation{"message_id"}
+  if reservedEpoch.isNil or reservedEpoch.kind != JInt or messageId.isNil or
+      messageId.kind != JInt or reservedEpoch.getBiggestInt() < 0 or
+      uint64(reservedEpoch.getBiggestInt()) != epoch or messageId.getBiggestInt() < 0:
+    return @[]
+  @(toBytesLE(epoch)) & @(toBytesLE(uint64(messageId.getBiggestInt())))
+
 method generateProofAsync*(
     sp: ModuleRlnProtection, bindingData: seq[byte], epoch: uint64
 ): Future[Result[ProofResult, string]] {.async: (raises: [CancelledError]).} =
@@ -379,8 +407,7 @@ method generateProofAsync*(
   let encoded = proof.toBytes()
   discard RateLimitProof.decode(encoded).valueOr:
     return err("RLN backend returned a malformed proof: " & $error)
-  # Allocations are durable in the backend. Discarding cover never reuses one.
-  return ok(ProofResult(proof: encoded, token: @(proof.epoch)))
+  return ok(ProofResult(proof: encoded, token: releaseToken(response, epoch)))
 
 method generateProofAsync*(
     sp: ModuleRlnProtection, bindingData: seq[byte]
@@ -388,13 +415,56 @@ method generateProofAsync*(
   return await sp.generateProofAsync(bindingData, sp.epochNow())
 
 method precomputeCoverProofs*(sp: ModuleRlnProtection): bool {.gcsafe, raises: [].} =
-  false
+  ## Mix reads this at build and at send, so it must not change while running.
+  sp.config.precomputeCoverProofs
+
+proc tokenEpoch(token: seq[byte]): uint64 =
+  uint64.fromBytesLE(token.toOpenArray(0, 7))
 
 method isProofTokenValid*(
     sp: ModuleRlnProtection, token: seq[byte]
 ): bool {.gcsafe, raises: [].} =
-  token.len == 0 or
-    (token.len == 32 and uint64.fromBytesLE(token.toOpenArray(0, 7)) == sp.epochNow())
+  token.len == 0 or (
+    token.len == ReleaseTokenSize and token.tokenEpoch == sp.epochNow()
+  )
+
+proc releaseMessageId(
+    sp: ModuleRlnProtection, epoch, messageId: uint64
+) {.async: (raises: []).} =
+  try:
+    let released =
+      await sp.scopedCall("release_message_id", %*[int64(epoch), int64(messageId)])
+    if released.isOk:
+      mix_rln_module_message_id_releases.inc(labelValues = ["released"])
+    else:
+      mix_rln_module_message_id_releases.inc(labelValues = ["refused"])
+      debug "RLN module kept a message id spent",
+        epoch, messageId, error = released.error
+  except CancelledError:
+    mix_rln_module_message_id_releases.inc(labelValues = ["cancelled"])
+
+method reclaimProofToken*(
+    sp: ModuleRlnProtection, token: seq[byte]
+) {.gcsafe, raises: [].} =
+  ## Mix calls this only for a packet that never left this node.
+  if not sp.running or token.len != ReleaseTokenSize:
+    return
+  let epoch = token.tokenEpoch
+  if epoch != sp.epochNow():
+    mix_rln_module_message_id_releases.inc(labelValues = ["stale_epoch"])
+    return
+  let messageId = uint64.fromBytesLE(token.toOpenArray(8, 15))
+  let id = sp.nextReleaseId
+  inc sp.nextReleaseId
+  let release = sp.releaseMessageId(epoch, messageId)
+  if release.finished:
+    return
+  sp.releases[id] = release
+  release.addCallback(
+    proc(udata: pointer) {.gcsafe, raises: [].} =
+      var done: Future[void]
+      discard sp.releases.pop(id, done)
+  )
 
 proc broadcastMetadata(
     sp: ModuleRlnProtection, data: seq[byte]

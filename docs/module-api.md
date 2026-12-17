@@ -50,9 +50,34 @@ coordination channel; Logos Mixnet requires RLN-protected Relay. Registry member
 synchronization belongs to the backend, so this mode does not gossip membership
 announcements.
 
-Cover precomputation prepares Sphinx packets without spending backend quota.
-A proof is generated when a cover packet is sent. A spent backend allocation
-is never reclaimed or reused, including after cancellation or a failed send.
+With a backend before rln_module 0.20.3, every message id the backend
+allocates stays spent, including after cancellation or a failed send. Proof
+replies give Mix no token, so Mix keeps the slot too.
+
+rln_module 0.20.3 adds a `reservation` to each proof reply. The adapter turns
+it into a 16-byte token (epoch, then message id, both u64 little-endian).
+When Mix reclaims a packet that never left this node, the adapter sends
+`release_message_id(registry_id, rln_identifier_hex, epoch, message_id)` with
+integer epoch and id, without waiting for it. The backend reuses the id for the
+next proof in that epoch. Only current-epoch tokens are sent. The backend checks
+the epoch, the allocation and double releases again, so a refused release only
+keeps the id spent. A reply with no usable reservation gives no token.
+Shutdown cancels releases still in flight.
+
+By default, cover precomputation prepares Sphinx packets without a proof, and
+the proof is generated when a cover packet is sent. `precomputeCoverProofs`
+in `ModuleRlnConfig` (default off) proves cover packets during precomputation
+instead. It is fixed when the adapter is built, because Mix asks once when it
+builds a cover packet and again when it sends it. With reservations, a
+discarded precomputed packet gives its id back. Without them it keeps the id
+spent. The pre-send hold already overlaps the proof, so the option only saves
+time when a proof outlasts the hold.
+
+A host must route `release_message_id` in the same change that brings in this
+adapter. A backend that reserves ids behind a host that answers
+`unknown method` burns the id of every packet Mix reclaims. A
+proof request Mix cancels while the backend is working still spends its id,
+because the reply never reaches the adapter.
 
 `module_transport` supplies the standalone FFI's request correlation: at most
 64 pending requests, bounded waits, first response wins, and rejection of
@@ -87,6 +112,9 @@ Build the host with `-d:metrics` and expose its metrics registry:
   Uses a monotonic clock around the module call and response parsing, including
   transport, backend queueing, and cold-path work. A successful call can still
   return an invalid-proof verdict; this metric does not measure packet acceptance.
+- `mix_rln_module_message_id_releases`: reclaimed proof tokens, labelled
+  `outcome=released|refused|stale_epoch|cancelled`. `stale_epoch` tokens are
+  never sent; `cancelled` releases were still in flight at shutdown.
 
 Measure real module calls on the target hardware with real memberships and
 protected coordination. Record cold-start calls separately, then collect warm
